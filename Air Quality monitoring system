@@ -1,0 +1,373 @@
+
+/*
+  AIR QUALITY MONITORING SYSTEM
+  Arduino Uno + MQ-135 + DHT22 + ESP8266 ESP-01
+  Cloud Dashboard: ThingSpeak
+
+  ThingSpeak fields:
+  Field 1 = MQ-135 raw analog value
+  Field 2 = Temperature (C)
+  Field 3 = Humidity (%)
+  Field 4 = Air quality status (0=GOOD, 1=MODERATE, 2=POOR)
+
+  IMPORTANT:
+  Gas thresholds below are prototype/demo thresholds.
+  They are NOT official AQI or calibrated ppm values.
+*/
+
+#include <SoftwareSerial.h>
+#include <DHT.h>
+
+// ---------------- SENSOR CONFIGURATION ----------------
+
+#define MQ135_PIN A0
+
+#define DHT_PIN 2
+#define DHT_TYPE DHT22
+
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// ---------------- ESP8266 CONFIGURATION ----------------
+
+// Arduino RX receives ESP TX
+// Arduino TX sends to ESP RX through a voltage divider
+SoftwareSerial espSerial(7, 8);  // RX, TX
+
+// ---------------- WIFI DETAILS ----------------
+
+const char WIFI_SSID[] = "YOUR_WIFI_NAME";
+const char WIFI_PASSWORD[] = "YOUR_WIFI_PASSWORD";
+
+// ---------------- THINGSPEAK DETAILS ----------------
+
+const char THINGSPEAK_WRITE_KEY[] = "YOUR_WRITE_API_KEY";
+
+// ---------------- AIR QUALITY THRESHOLDS ----------------
+
+// Adjust only after observing and calibrating your sensor.
+// These are example raw ADC thresholds.
+
+const int MODERATE_THRESHOLD = 350;
+const int POOR_THRESHOLD = 600;
+
+// Upload interval: 20 seconds
+const unsigned long UPLOAD_INTERVAL = 20000;
+
+unsigned long lastUploadTime = 0;
+
+// -------------------------------------------------------
+// Read ESP8266 response until a required word is received
+// -------------------------------------------------------
+
+bool waitForResponse(const char *expected,
+                     unsigned long timeout) {
+
+  unsigned long startTime = millis();
+  String response = "";
+
+  while (millis() - startTime < timeout) {
+
+    while (espSerial.available()) {
+
+      char c = espSerial.read();
+
+      response += c;
+
+      Serial.write(c);
+
+      if (response.indexOf(expected) != -1) {
+        return true;
+      }
+
+      // Prevent excessive String memory usage
+      if (response.length() > 250) {
+        response = response.substring(150);
+      }
+    }
+  }
+
+  return false;
+}
+
+// -------------------------------------------------------
+// Send AT command to ESP8266
+// -------------------------------------------------------
+
+bool sendATCommand(const String &command,
+                   const char *expected,
+                   unsigned long timeout) {
+
+  Serial.println();
+  Serial.print("ESP Command: ");
+  Serial.println(command);
+
+  espSerial.println(command);
+
+  return waitForResponse(expected, timeout);
+}
+
+// -------------------------------------------------------
+// Connect ESP8266 to Wi-Fi
+// -------------------------------------------------------
+
+bool connectWiFi() {
+
+  Serial.println();
+  Serial.println("Connecting ESP8266 to Wi-Fi...");
+
+  sendATCommand("AT", "OK", 3000);
+
+  sendATCommand("AT+CWMODE=1", "OK", 3000);
+
+  String wifiCommand = "AT+CWJAP=\"";
+  wifiCommand += WIFI_SSID;
+  wifiCommand += "\",\"";
+  wifiCommand += WIFI_PASSWORD;
+  wifiCommand += "\"";
+
+  bool connected = sendATCommand(
+    wifiCommand,
+    "OK",
+    20000
+  );
+
+  if (connected) {
+    Serial.println("Wi-Fi connected!");
+  } else {
+    Serial.println("Wi-Fi connection failed.");
+  }
+
+  return connected;
+}
+
+// -------------------------------------------------------
+// Read MQ-135 sensor
+// -------------------------------------------------------
+
+int readGasSensor() {
+
+  int gasValue = analogRead(MQ135_PIN);
+
+  return gasValue;
+}
+
+// -------------------------------------------------------
+// Read DHT22 sensor
+// -------------------------------------------------------
+
+bool readEnvironment(float &temperature,
+                    float &humidity) {
+
+  humidity = dht.readHumidity();
+  temperature = dht.readTemperature();
+
+  if (isnan(humidity) || isnan(temperature)) {
+
+    Serial.println("DHT22 reading failed!");
+
+    return false;
+  }
+
+  return true;
+}
+
+// -------------------------------------------------------
+// Determine prototype air quality status
+// -------------------------------------------------------
+
+int getAirQualityStatus(int gasValue) {
+
+  if (gasValue < MODERATE_THRESHOLD) {
+    return 0;  // GOOD
+  }
+
+  else if (gasValue < POOR_THRESHOLD) {
+    return 1;  // MODERATE
+  }
+
+  else {
+    return 2;  // POOR
+  }
+}
+
+// -------------------------------------------------------
+// Upload sensor data to ThingSpeak
+// -------------------------------------------------------
+
+bool uploadToThingSpeak(int gasValue,
+                        float temperature,
+                        float humidity,
+                        int status) {
+
+  Serial.println();
+  Serial.println("Uploading data to ThingSpeak...");
+
+  // Start TCP connection
+  String connectCommand =
+    "AT+CIPSTART=\"TCP\",\"api.thingspeak.com\",80";
+
+  if (!sendATCommand(connectCommand, "OK", 10000)) {
+
+    Serial.println("TCP connection failed.");
+
+    return false;
+  }
+
+  // Create HTTP GET request
+  String request = "GET /update?api_key=";
+
+  request += THINGSPEAK_WRITE_KEY;
+
+  request += "&field1=";
+  request += String(gasValue);
+
+  request += "&field2=";
+  request += String(temperature, 1);
+
+  request += "&field3=";
+  request += String(humidity, 1);
+
+  request += "&field4=";
+  request += String(status);
+
+  request += " HTTP/1.1\r\n";
+
+  request += "Host: api.thingspeak.com\r\n";
+
+  request += "Connection: close\r\n\r\n";
+
+  // Tell ESP8266 how many bytes will be sent
+  String sendCommand = "AT+CIPSEND=";
+
+  sendCommand += String(request.length());
+
+  if (!sendATCommand(sendCommand, ">", 5000)) {
+
+    Serial.println("CIPSEND failed.");
+
+    sendATCommand("AT+CIPCLOSE", "OK", 3000);
+
+    return false;
+  }
+
+  // Send HTTP request
+  espSerial.print(request);
+
+  Serial.println("HTTP request sent.");
+
+  // Wait for ESP send confirmation
+  bool sent = waitForResponse("SEND OK", 10000);
+
+  if (sent) {
+    Serial.println("Data sent to ThingSpeak.");
+  } else {
+    Serial.println("No SEND OK response.");
+  }
+
+  // Close TCP connection
+  sendATCommand("AT+CIPCLOSE", "OK", 5000);
+
+  return sent;
+}
+
+// -------------------------------------------------------
+// SETUP
+// -------------------------------------------------------
+
+void setup() {
+
+  Serial.begin(9600);
+
+  espSerial.begin(9600);
+
+  dht.begin();
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println(" AIR QUALITY MONITORING SYSTEM ");
+  Serial.println("================================");
+
+  Serial.println("Initializing sensors...");
+
+  delay(2000);
+
+  connectWiFi();
+
+  Serial.println();
+  Serial.println("System ready!");
+}
+
+// -------------------------------------------------------
+// MAIN LOOP
+// -------------------------------------------------------
+
+void loop() {
+
+  unsigned long currentTime = millis();
+
+  if (currentTime - lastUploadTime >= UPLOAD_INTERVAL) {
+
+    lastUploadTime = currentTime;
+
+    // Read gas sensor
+    int gasValue = readGasSensor();
+
+    // Read DHT22
+    float temperature = 0;
+    float humidity = 0;
+
+    bool dhtValid = readEnvironment(
+      temperature,
+      humidity
+    );
+
+    // Determine air quality status
+    int status = getAirQualityStatus(gasValue);
+
+    // Print readings
+    Serial.println();
+    Serial.println("--------- SENSOR DATA ---------");
+
+    Serial.print("Gas Sensor Raw Value: ");
+    Serial.println(gasValue);
+
+    if (dhtValid) {
+
+      Serial.print("Temperature: ");
+      Serial.print(temperature);
+      Serial.println(" C");
+
+      Serial.print("Humidity: ");
+      Serial.print(humidity);
+      Serial.println(" %");
+    }
+
+    Serial.print("Air Quality Status: ");
+
+    if (status == 0) {
+      Serial.println("GOOD");
+    }
+
+    else if (status == 1) {
+      Serial.println("MODERATE");
+    }
+
+    else {
+      Serial.println("POOR");
+      Serial.println("WARNING: High gas sensor reading!");
+    }
+
+    // Upload only when DHT22 readings are valid
+    if (dhtValid) {
+
+      uploadToThingSpeak(
+        gasValue,
+        temperature,
+        humidity,
+        status
+      );
+    }
+
+    Serial.println("------------------------------");
+  }
+}
